@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Manifest Repair Script
+# Part of Enter The Wired project
+#
+# Repairs Steam app manifests that the Steam client's update scheduler has
+# mangled into the "content still encrypted" / "Missing decryption key" state.
+#
+# Background: Steam queues a background update for every app whose manifest
+# it considers not fully installed. For apps installed by ACCELA (depot
+# manifests fetched out of band), that update demands depot decryption keys
+# from Steam's own license servers, which are not available. Steam then
+# stamps the manifest with StateFlags "files missing / encrypted" and
+# UpdateResult 8 and retries forever, blocking the game from launching even
+# though the deployed files are complete and healthy.
+#
+# This script finds manifests in that state whose install folder still
+# exists, backs them up, and rewrites them to the healthy "fully installed"
+# form (the same one ACCELA writes), so Steam shows Play instead of
+# attempting an update that can never succeed.
+#
+# StateFlags bits relevant here:
+#   1    unmounted          8    encrypted (decryption key missing)
+#   2    update required    32   files missing
+#   4    fully installed    1024 uninstalling (never touched)
+#
+# Usage: fix-manifests [--dry-run] [STEAM_ROOT ...]
+#   --dry-run         Report what would be repaired without changing files
+#   STEAM_ROOT ...    Explicit Steam root directories (default: auto-detect
+#                     native and Flatpak Steam installations)
+
+# Colors (disabled if not a fully interactive terminal)
+if [ -t 1 ] && [ -t 0 ]; then
+    GREEN='\033[0;32m'
+    RED='\033[0;31m'
+    YELLOW='\033[1;33m'
+    NC='\033[0m'
+else
+    GREEN=''
+    RED=''
+    YELLOW=''
+    NC=''
+fi
+
+die() {
+    echo -e "${RED}Error: $*${NC}" >&2
+    exit 1
+}
+
+DRY_RUN=0
+POSITIONAL=()
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        -h|--help)
+            sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) POSITIONAL+=("$arg") ;;
+    esac
+done
+
+# Writing manifests while Steam runs gets them overwritten from its in-memory
+# state, so real repairs require Steam to be closed. A dry run only reads.
+if [ "$DRY_RUN" -eq 0 ] && pgrep -x steam >/dev/null 2>&1; then
+    die "Steam is running. Quit Steam first (steam -shutdown), then re-run (or use --dry-run to preview)."
+fi
+
+# Collect Steam roots: explicit arguments win, otherwise auto-detect
+NATIVE_STEAM="$HOME/.steam/steam"
+FLATPAK_STEAM="$HOME/.var/app/com.valvesoftware.Steam/.steam/steam"
+
+if [ "${#POSITIONAL[@]}" -gt 0 ]; then
+    STEAM_ROOTS=("${POSITIONAL[@]}")
+else
+    STEAM_ROOTS=()
+    [ -d "$NATIVE_STEAM" ] && STEAM_ROOTS+=("$NATIVE_STEAM")
+    [ -d "$FLATPAK_STEAM" ] && STEAM_ROOTS+=("$FLATPAK_STEAM")
+fi
+
+if [ "${#STEAM_ROOTS[@]}" -eq 0 ]; then
+    die "No Steam installation found (looked for $NATIVE_STEAM and $FLATPAK_STEAM)."
+fi
+
+# Gather every library path registered in each root's libraryfolders.vdf
+LIBRARIES=()
+seen_libs=""
+add_library() {
+    local lib="$1"
+    [ -d "$lib/steamapps" ] || return 0
+    case "$seen_libs" in
+        *"|$lib|"*) return 0 ;;
+    esac
+    seen_libs="$seen_libs|$lib|"
+    LIBRARIES+=("$lib")
+}
+
+for root in "${STEAM_ROOTS[@]}"; do
+    add_library "$root"
+    libconf="$root/config/libraryfolders.vdf"
+    if [ -f "$libconf" ]; then
+        while IFS= read -r lib; do
+            add_library "$lib"
+        done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)".*/\1/p' "$libconf")
+    fi
+done
+
+if [ "${#LIBRARIES[@]}" -eq 0 ]; then
+    die "No Steam libraries with a steamapps directory were found."
+fi
+
+# Extract a single decimal value from a manifest (first match, empty if absent)
+acf_value() {
+    sed -n 's/.*"'"$1"'"[[:space:]]*"\([0-9]*\)".*/\1/p' "$2" | head -n 1
+}
+
+# Extract a string value (installdir)
+acf_string() {
+    sed -n 's/.*"installdir"[[:space:]]*"\(.*\)".*/\1/p' "$1" | head -n 1
+}
+
+# A manifest needs repair only for the unfixable state: Steam marked the
+# content encrypted (bit 8) or recorded UpdateResult 8 from a repair that
+# failed on the depot decryption key fetch. Plain "update required" states
+# and other update results on licensed games are Steam's own business and
+# are left alone.
+needs_repair() {
+    local manifest="$1"
+    local flags update_result staging_size installdir
+
+    flags="$(acf_value StateFlags "$manifest")"
+    update_result="$(acf_value UpdateResult "$manifest")"
+    staging_size="$(acf_value StagingSize "$manifest")"
+    flags="${flags:-0}"
+
+    # Uninstalling or a staged download in progress: leave it alone
+    if (( flags & 1024 )); then return 1; fi
+    if [ -n "$staging_size" ] && [ "$staging_size" != "0" ]; then return 1; fi
+
+    # Only repair when the deployed install folder actually exists
+    installdir="$(acf_string "$manifest")"
+    local lib="$2"
+    if [ -z "$installdir" ] || [ ! -d "$lib/steamapps/common/$installdir" ]; then
+        return 1
+    fi
+
+    if (( flags & 8 )); then return 0; fi
+    if [ "$update_result" = "8" ]; then return 0; fi
+
+    return 1
+}
+
+repair_manifest() {
+    local manifest="$1"
+    local tmp="${manifest}.tmp.$$"
+
+    tr -d '\r' < "$manifest" | awk '
+        /"StateFlags"/        { sub(/"[0-9]+"/, "\"4\"");          print; next }
+        /"UpdateResult"/      {                                    next }
+        /"DownloadType"/      { sub(/"[0-9]+"/, "\"0\"");          print; next }
+        /"ScheduledAutoUpdate"/ { sub(/"[0-9]+"/, "\"0\"");        print; next }
+        /"TargetBuildID"/     { sub(/"[0-9]+"/, "\"0\"");          print; next }
+        { print }
+    ' > "$tmp"
+
+    mv "$tmp" "$manifest"
+}
+
+REPAIRED=0
+SKIPPED=0
+
+for lib in "${LIBRARIES[@]}"; do
+    for manifest in "$lib"/steamapps/appmanifest_*.acf; do
+        [ -f "$manifest" ] || continue
+
+        if ! needs_repair "$manifest" "$lib"; then
+            SKIPPED=$((SKIPPED + 1))
+            continue
+        fi
+
+        appid="$(basename "$manifest" .acf)"
+        appid="${appid#appmanifest_}"
+        name="$(sed -n 's/.*"name"[[:space:]]*"\(.*\)".*/\1/p' "$manifest" | head -n 1)"
+        flags="$(acf_value StateFlags "$manifest")"
+        update_result="$(acf_value UpdateResult "$manifest")"
+
+        echo -e "${YELLOW}Mangled manifest found:${NC} $name (AppID $appid)"
+        echo -e "  StateFlags: ${flags:-?}  UpdateResult: ${update_result:-none}"
+        echo -e "  $manifest"
+
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo -e "  ${YELLOW}Would back up and repair (dry run)${NC}"
+        else
+            backup="${manifest}.bak-$(date +%Y%m%d-%H%M%S)"
+            cp -a "$manifest" "$backup"
+            repair_manifest "$manifest"
+            echo -e "  ${GREEN}Repaired${NC} (backup: $(basename "$backup"))"
+        fi
+        echo ""
+        REPAIRED=$((REPAIRED + 1))
+    done
+done
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo -e "Dry run complete: ${YELLOW}$REPAIRED${NC} manifest(s) would be repaired, $SKIPPED already healthy."
+    echo "Run again without --dry-run to apply."
+else
+    echo -e "Done: ${GREEN}$REPAIRED${NC} manifest(s) repaired, $SKIPPED already healthy."
+fi
+echo "Start Steam afterwards; repaired games should show Play instead of an update error."
